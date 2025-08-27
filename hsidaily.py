@@ -189,10 +189,12 @@ def yf_history(ticker: str, days: int = LOOKBACK_DAYS) -> pd.DataFrame:
         df = tk.history(period="6mo", interval="1d", auto_adjust=False, actions=False)
     df = df.rename_axis("Date").reset_index()
     # Ensure timezone-aware datetimes in HK timezone for proper market hours
-    if df["Date"].dtype == "datetime64[ns, UTC]":
-        df["Date"] = df["Date"].dt.tz_convert(HK_TZ)
-    else:
+    if df["Date"].dt.tz is None:
+        # Timezone-naive: assume UTC and convert to HK
         df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize("UTC").dt.tz_convert(HK_TZ)
+    elif str(df["Date"].dt.tz) != str(HK_TZ):
+        # Already timezone-aware but not HK timezone
+        df["Date"] = df["Date"].dt.tz_convert(HK_TZ)
     return df
 
 def yf_live_quote(ticker: str) -> Tuple[Optional[float], Optional[int], Optional[datetime]]:
@@ -280,7 +282,10 @@ def compute_indicators(df: pd.DataFrame, use_live: bool, ticker: str) -> Indicat
 
     # last valid row for indicators
     last = df.iloc[-1]
-    macd_prev = df["MACD"].iloc[-2] if len(df) > 1 else np.nan
+    try:
+        macd_prev = df["MACD"].iloc[-2] if len(df) > 1 else df["MACD"].iloc[-1]
+    except (KeyError, IndexError):
+        macd_prev = np.nan
 
     # price/volume/time: prefer live if requested and available
     price = float(last["Close"])
@@ -303,17 +308,17 @@ def compute_indicators(df: pd.DataFrame, use_live: bool, ticker: str) -> Indicat
         low=float(last["Low"]),
         close=float(last["Close"]),
         volume=volume,
-        rsi14=float(last["RSI14"]),
-        ema5=float(last["EMA5"]),
-        ema20=float(last["EMA20"]),
-        ema50=float(last["EMA50"]),
-        macd=float(last["MACD"]),
-        macd_prev=float(macd_prev) if not math.isnan(macd_prev) else float(last["MACD"]),
-        macd_signal=float(last["MACD_SIGNAL"]),
-        atr14=float(last["ATR14"]),
-        high20=float(last["HIGH20"]),
-        low20=float(last["LOW20"]),
-        vol20_avg=float(last["VOL20"]),
+        rsi14=float(last["RSI14"]) if not pd.isna(last["RSI14"]) else 50.0,
+        ema5=float(last["EMA5"]) if not pd.isna(last["EMA5"]) else price,
+        ema20=float(last["EMA20"]) if not pd.isna(last["EMA20"]) else price,
+        ema50=float(last["EMA50"]) if not pd.isna(last["EMA50"]) else price,
+        macd=float(last["MACD"]) if not pd.isna(last["MACD"]) else 0.0,
+        macd_prev=float(macd_prev) if not pd.isna(macd_prev) else 0.0,
+        macd_signal=float(last["MACD_SIGNAL"]) if not pd.isna(last["MACD_SIGNAL"]) else 0.0,
+        atr14=float(last["ATR14"]) if not pd.isna(last["ATR14"]) else 1.0,
+        high20=float(last["HIGH20"]) if not pd.isna(last["HIGH20"]) else price,
+        low20=float(last["LOW20"]) if not pd.isna(last["LOW20"]) else price,
+        vol20_avg=float(last["VOL20"]) if not pd.isna(last["VOL20"]) else volume,
         dt=dt,
     )
 
@@ -381,8 +386,14 @@ def evaluate_signals(ticker: str, df: pd.DataFrame, ind: Indicators, today_hk: d
 
     # Previous candle for reversal checks
     prev = df.iloc[-2] if len(df) > 1 else None
-    prev_rsi = float(rsi(df["Close"], 14).iloc[-2]) if len(df) > 1 else ind.rsi14
-    prev_macd = float(df["MACD"].iloc[-2]) if len(df) > 1 else ind.macd
+    try:
+        prev_rsi = float(rsi(df["Close"], 14).iloc[-2]) if len(df) > 1 else ind.rsi14
+    except (KeyError, IndexError):
+        prev_rsi = ind.rsi14
+    try:
+        prev_macd = float(df["MACD"].iloc[-2]) if len(df) > 1 else ind.macd
+    except (KeyError, IndexError):
+        prev_macd = ind.macd
 
     # --- A) Strong BUY — Breakout
     # MODIFICATION GUIDE: Adjust breakout thresholds here
@@ -572,6 +583,7 @@ def run_dashboard():
             )
         except Exception as e:
             print(f"[ERROR] {t}: {e}")
+            continue
 
     # --- 4.1 Snapshot Table - Current market overview
     # MODIFICATION GUIDE: Customize table columns, formatting, or add new metrics here
@@ -606,7 +618,9 @@ def run_dashboard():
             "ATR-14": round(s.ind.atr14, 3),
             "Recommendation": s.signals.recommendation
         })
-    snap_df = pd.DataFrame(rows).sort_values(["Ticker"])
+    snap_df = pd.DataFrame(rows)
+    if not snap_df.empty:
+        snap_df = snap_df.sort_values(["Ticker"])
 
     # --- 4.6 Tracking vs H03 - Performance measurement
     # MODIFICATION GUIDE: Portfolio performance calculation vs baseline strategy
